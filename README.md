@@ -178,18 +178,58 @@ To allow browsers to upload directly to your S3 bucket, configure CORS on the bu
 
 ---
 
+## Local playground
+
+The repo includes an example app that uploads real files to a local S3-compatible server ([RustFS](https://github.com/rustfs/rustfs)) and shows them: image, video, audio, PDF, text and JSON previews, plus public, signed and download links. You don't need an AWS account, and you don't need Docker.
+
+```bash
+pnpm install
+pnpm dev
+```
+
+Then open http://localhost:5173.
+
+`pnpm dev` does three things:
+
+1. **Starts local S3 on port 9000.** If Docker is running, it uses the `rustfs/rustfs` image (`example/docker-compose.yml`). If not, it downloads the official RustFS binary for your OS once (about 120 MB, checked against a pinned SHA-256), stores it in `example/.local-s3/` and runs it directly. Either way it creates the `convex-s3-demo` bucket with CORS and public read access.
+2. **Runs a local Convex backend** with `convex dev`. The first time, the CLI asks how to set up the project: choose to run it locally, no account needed. Convex has to run locally here, because a cloud deployment can't reach `localhost:9000`.
+3. **Starts the Vite app** in `example/`.
+
+The example imports the component and client straight from `convex/` and `src/`, so changes to the library show up without a build step.
+
+| Command | What it does |
+|---|---|
+| `pnpm dev` | Local S3 + local Convex + the example app |
+| `pnpm s3` | Only start local S3 |
+| `pnpm s3 --native` / `pnpm s3 --docker` | Force the native binary or Docker |
+| `pnpm s3:stop` | Stop the Docker container (the native server stops with Ctrl+C) |
+
+The RustFS console is at http://localhost:9001 (login `rustfsadmin` / `rustfsadmin`). These are public development credentials. Never use them for anything real.
+
+Prebuilt RustFS binaries exist for Windows x64, macOS on Apple silicon, and Linux x64/arm64. On other systems (for example Intel Macs), start Docker first.
+
+To point the same example at real AWS S3, Cloudflare R2 or another provider, set the `S3_*` variables on the local deployment, for example `npx convex env set S3_BUCKET my-bucket`. Once `S3_BUCKET` is set, the example uses only the environment variables and ignores the local defaults.
+
+---
+
 ## Project Structure
 
 ```text
 convex-S3-component/
-├── convex/
+├── convex/                 # the component (published)
 │   ├── convex.config.ts
 │   ├── lib.ts
 │   ├── schema.ts
 │   └── _generated/
 ├── src/
-│   └── client.ts
+│   └── client.ts           # S3Storage client (published)
+├── example/                # local playground (not published)
+│   ├── convex/             # example app's Convex functions
+│   ├── src/                # React UI
+│   ├── scripts/local-s3.mjs
+│   └── docker-compose.yml
 ├── client.ts
+├── convex.json             # points `convex dev` at example/convex
 ├── package.json
 └── tsconfig.build.json
 ```

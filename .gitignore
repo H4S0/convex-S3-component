@@ -4,3 +4,5 @@ dist/
 .npm-cache/
 .pack/
 *.tgz
+.env.local
+example/.local-s3/
