@@ -57,9 +57,16 @@
     "clean": "rimraf dist",
     "codegen": "convex codegen --component-dir ./convex",
     "build": "rimraf dist && tsc -p tsconfig.build.json",
-    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p example/tsconfig.json",
     "pack:local": "pnpm run build && pnpm pack",
-    "prepublishOnly": "pnpm run build"
+    "prepublishOnly": "pnpm run build",
+    "dev": "pnpm run dev:setup && concurrently -n s3,convex,web -c cyan,magenta,green \"pnpm:dev:s3\" \"pnpm:dev:convex\" \"pnpm:dev:web\"",
+    "dev:setup": "convex dev --once",
+    "dev:s3": "node example/scripts/local-s3.mjs",
+    "dev:convex": "convex dev --typecheck-components",
+    "dev:web": "vite example",
+    "s3": "node example/scripts/local-s3.mjs",
+    "s3:stop": "node example/scripts/local-s3.mjs --stop"
   },
   "publishConfig": {
     "access": "public"
