@@ -1,5 +1,10 @@
 name: Release
 
+# Publish a new version by creating a GitHub Release whose tag is
+# v<package.json version> (for example v0.5.0) on a commit that is on main.
+# "Run workflow" from main also works. Either way the npm-publish environment
+# asks for approval first.
+
 on:
   release:
     types: [published]
@@ -8,12 +13,27 @@ on:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    environment: npm-publish # requires manual approval, and only runs from main
+    environment: npm-publish # requires manual approval; allows main and v* tags
     permissions:
       contents: read
       id-token: write # required for npm trusted publishing (OIDC)
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # needed to check that the tag is on main
+
+      - name: Check the release tag
+        if: github.event_name == 'release'
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Release tag $GITHUB_REF_NAME doesn't match package.json version $version. Tag the release v$version."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::Tag $GITHUB_REF_NAME points to a commit that isn't on main. Merge to main first, then tag."
+            exit 1
+          fi
 
       - uses: pnpm/action-setup@v4
 
@@ -30,4 +50,21 @@ jobs:
 
       - run: pnpm run typecheck
 
-      - run: npm publish
+      # Lets a GitHub Release be created for a version that was already
+      # published (and lets a run be retried) without failing on npm's
+      # "cannot publish over an existing version".
+      - name: Check whether this version is already on npm
+        id: npm
+        run: |
+          name=$(node -p "require('./package.json').name")
+          version=$(node -p "require('./package.json').version")
+          if npm view "$name@$version" version > /dev/null 2>&1; then
+            echo "::notice::$name@$version is already on npm, so there is nothing to publish."
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish to npm
+        if: steps.npm.outputs.published != 'true'
+        run: npm publish

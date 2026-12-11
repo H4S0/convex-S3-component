@@ -267,6 +267,16 @@ pnpm run pack:local
 
 That gives you a local package archive you can install into a separate Convex app to verify the packaged component entry points before publishing to npm.
 
+### Releasing
+
+Publishing runs in GitHub Actions (`.github/workflows/release.yml`) through npm trusted publishing, so no npm token is needed.
+
+1. On `main`, bump `version` in `package.json` (for example to `0.5.0`), commit and push.
+2. On GitHub, create a release with the tag `v0.5.0` (the tag must be `v` + the `package.json` version) on `main`, and publish it.
+3. In the Release workflow run, click **Review deployments** and approve `npm-publish`.
+
+The workflow refuses a tag that doesn't match `package.json` or isn't on `main`, and skips publishing if that version is already on npm. Running the workflow by hand from `main` also works.
+
 ---
 
 ## License
