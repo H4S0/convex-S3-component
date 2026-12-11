@@ -106,6 +106,12 @@ export class S3Storage {
       region: this.config.region,
       endpoint: this.config.endpoint,
       forcePathStyle: true,
+      // Recent SDK versions sign a CRC32 checksum into presigned URLs by
+      // default. Browsers don't send the matching header, and S3-compatible
+      // providers (RustFS, R2, MinIO) may reject it, so only add checksums
+      // when an operation requires one.
+      requestChecksumCalculation: 'WHEN_REQUIRED',
+      responseChecksumValidation: 'WHEN_REQUIRED',
       credentials: {
         accessKeyId: this.config.accessKeyId,
         secretAccessKey: this.config.secretAccessKey,
