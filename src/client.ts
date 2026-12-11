@@ -213,6 +213,13 @@ export class S3Storage {
     })
   }
 
+  async listMetadata(ctx: RunQueryCtx, options?: { limit?: number }) {
+    return ctx.runQuery(this.component.lib.listMetadata, {
+      bucket: this.config.bucket,
+      limit: options?.limit,
+    })
+  }
+
   async deleteObject(ctx: RunMutationCtx, key: string) {
     await ctx.runMutation(this.component.lib.deleteMetadata, {
       key,
