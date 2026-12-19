@@ -6,9 +6,12 @@ import {
   UploadPartCommand,
   CompleteMultipartUploadCommand,
   AbortMultipartUploadCommand,
+  DeleteObjectCommand,
+  DeleteObjectsCommand,
   HeadObjectCommand,
 } from '@aws-sdk/client-s3'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
+import { createPresignedPost } from '@aws-sdk/s3-presigned-post'
 import type {
   GenericActionCtx,
   GenericMutationCtx,
@@ -33,6 +36,36 @@ export interface UploadUrlOptions {
   cacheControl?: string
   contentDisposition?: string
   expiresIn?: number
+}
+
+export interface UploadPostOptions {
+  /** Object key. Defaults to a random UUID. */
+  key?: string
+  /** Content type of the file. Signed as an exact `Content-Type` condition. */
+  contentType: string
+  /** Largest accepted file, in bytes. S3 rejects anything bigger. */
+  maxSize: number
+  /** Smallest accepted file, in bytes. Defaults to 1, so empty files are rejected. */
+  minSize?: number
+  /**
+   * Content types the caller may ask for: exact types (`application/pdf`),
+   * wildcards (`image/*`) or `*` for any type. Checked before signing.
+   */
+  allowedContentTypes?: string[]
+  /** Falls back to `defaultCacheControl`. */
+  cacheControl?: string
+  contentDisposition?: string
+  /** Seconds the form stays valid. Defaults to 300. */
+  expiresIn?: number
+}
+
+export interface UploadPost {
+  /** URL to POST the form to. */
+  url: string
+  /** Form fields to send before the `file` field, unchanged. */
+  fields: Record<string, string>
+  key: string
+  publicUrl: string
 }
 
 export interface DownloadUrlOptions {
@@ -63,6 +96,30 @@ export interface CompletedPart {
   etag: string
 }
 
+export interface DeleteObjectsResult {
+  /** Keys S3 reported as deleted. S3 also reports keys that did not exist. */
+  deleted: string[]
+  /** Keys S3 could not delete. Their metadata rows are kept. */
+  failed: { key: string; code?: string; message: string }[]
+}
+
+/** S3 accepts at most 1000 keys per DeleteObjects request. */
+const DELETE_OBJECTS_BATCH_SIZE = 1000
+
+function isNotFoundError(err: unknown): boolean {
+  const e = err as {
+    name?: string
+    Code?: string
+    $metadata?: { httpStatusCode?: number }
+  }
+  return (
+    e?.name === 'NotFound' ||
+    e?.name === 'NoSuchKey' ||
+    e?.Code === 'NoSuchKey' ||
+    e?.$metadata?.httpStatusCode === 404
+  )
+}
+
 type RunQueryCtx = {
   runQuery: GenericQueryCtx<GenericDataModel>['runQuery']
 }
@@ -72,14 +129,29 @@ type RunMutationCtx = {
 }
 type RunActionCtx = {
   runAction: GenericActionCtx<GenericDataModel>['runAction']
-  runQuery: GenericQueryCtx<GenericDataModel>['runQuery']
-  runMutation: GenericMutationCtx<GenericDataModel>['runMutation']
+  runQuery: GenericActionCtx<GenericDataModel>['runQuery']
+  runMutation: GenericActionCtx<GenericDataModel>['runMutation']
 }
 
 type ResolvedS3Config = Required<
   Omit<S3Config, 'publicBaseUrl' | 'defaultCacheControl' | 'endpoint'>
 > &
   Pick<S3Config, 'publicBaseUrl' | 'defaultCacheControl' | 'endpoint'>
+
+/** The media type without parameters, lowercased: `Text/Plain; charset=utf-8` → `text/plain`. */
+function mediaType(contentType: string): string {
+  return contentType.split(';')[0]!.trim().toLowerCase()
+}
+
+function isContentTypeAllowed(contentType: string, allowed: string[]): boolean {
+  const type = mediaType(contentType)
+  return allowed.some((pattern) => {
+    const wanted = mediaType(pattern)
+    if (wanted === '*' || wanted === '*/*') return true
+    if (wanted.endsWith('/*')) return type.startsWith(wanted.slice(0, -1))
+    return type === wanted
+  })
+}
 
 function validateS3Config(config: ResolvedS3Config): void {
   const missing: string[] = []
@@ -196,6 +268,68 @@ export class S3Storage {
     return { key: objectKey, url, publicUrl: this.getPublicUrl(objectKey) }
   }
 
+  /**
+   * Presigned POST upload where S3 itself enforces the limits: file size
+   * (`content-length-range`) and an exact `Content-Type`. Unlike a presigned
+   * PUT URL, the client can't upload a bigger file or switch the type.
+   *
+   * The browser sends `fields` as `multipart/form-data`, with the file as the
+   * last field.
+   */
+  async generateUploadPost(options: UploadPostOptions): Promise<UploadPost> {
+    const { contentType, maxSize, allowedContentTypes } = options
+    const minSize = options.minSize ?? 1
+
+    if (!contentType) {
+      throw new Error('generateUploadPost: contentType is required.')
+    }
+    if (!Number.isSafeInteger(maxSize) || maxSize < 1) {
+      throw new Error(
+        `generateUploadPost: maxSize must be a positive whole number of bytes, got ${maxSize}.`,
+      )
+    }
+    if (!Number.isSafeInteger(minSize) || minSize < 0 || minSize > maxSize) {
+      throw new Error(
+        `generateUploadPost: minSize must be a whole number of bytes between 0 and maxSize (${maxSize}), got ${minSize}.`,
+      )
+    }
+    // A POST policy holds one condition per field, so we can't sign "any of
+    // these types". Check the requested type here, then sign it exactly.
+    if (
+      allowedContentTypes &&
+      !isContentTypeAllowed(contentType, allowedContentTypes)
+    ) {
+      throw new Error(
+        `Content type "${contentType}" is not allowed. Allowed: ${allowedContentTypes.join(', ')}.`,
+      )
+    }
+
+    const objectKey = options.key ?? crypto.randomUUID()
+    const cacheControl = options.cacheControl ?? this.config.defaultCacheControl
+    const fields: Record<string, string> = { 'Content-Type': contentType }
+    if (cacheControl) fields['Cache-Control'] = cacheControl
+    if (options.contentDisposition) {
+      fields['Content-Disposition'] = options.contentDisposition
+    }
+
+    const { url, fields: signedFields } = await createPresignedPost(
+      this.getClient(),
+      {
+        Bucket: this.config.bucket,
+        Key: objectKey,
+        Fields: fields,
+        Conditions: [['content-length-range', minSize, maxSize]],
+        Expires: options.expiresIn ?? 300,
+      },
+    )
+    return {
+      url,
+      fields: signedFields,
+      key: objectKey,
+      publicUrl: this.getPublicUrl(objectKey),
+    }
+  }
+
   async getSignedUrl(key: string, expiresIn?: number): Promise<string>
   async getSignedUrl(key: string, options?: DownloadUrlOptions): Promise<string>
   async getSignedUrl(
@@ -219,17 +353,44 @@ export class S3Storage {
     )
   }
 
+  /**
+   * Records an uploaded object in the metadata table. Size and content type
+   * are read from S3 with a HEAD request, so they can't be faked by the
+   * client. `metadata` is only a fallback for values S3 doesn't return.
+   * Throws if the object doesn't exist.
+   */
   async syncMetadata(
     ctx: RunActionCtx,
     key: string,
-    metadata: { contentType: string; size: number },
-  ) {
-    await ctx.runMutation(this.component.lib.upsertMetadata, {
+    metadata?: { contentType?: string; size?: number },
+  ): Promise<{
+    key: string
+    bucket: string
+    contentType?: string
+    size?: number
+  }> {
+    let head
+    try {
+      head = await this.getClient().send(
+        new HeadObjectCommand({ Bucket: this.config.bucket, Key: key }),
+      )
+    } catch (err) {
+      if (isNotFoundError(err)) {
+        throw new Error(
+          `Cannot sync metadata: object "${key}" does not exist in bucket "${this.config.bucket}". ` +
+            `Call syncMetadata only after the upload has finished.`,
+        )
+      }
+      throw err
+    }
+    const record = {
       key,
       bucket: this.config.bucket,
-      contentType: metadata.contentType,
-      size: metadata.size,
-    })
+      contentType: head.ContentType ?? metadata?.contentType,
+      size: head.ContentLength ?? metadata?.size,
+    }
+    await ctx.runMutation(this.component.lib.upsertMetadata, record)
+    return record
   }
 
   async getMetadata(ctx: RunQueryCtx, key: string) {
@@ -246,7 +407,14 @@ export class S3Storage {
     })
   }
 
-  async deleteObject(ctx: RunMutationCtx, key: string) {
+  /**
+   * Deletes the object from S3, then its metadata row. Deleting a key that
+   * doesn't exist is not an error.
+   */
+  async deleteObject(ctx: RunActionCtx, key: string): Promise<void> {
+    await this.getClient().send(
+      new DeleteObjectCommand({ Bucket: this.config.bucket, Key: key }),
+    )
     await ctx.runMutation(this.component.lib.deleteMetadata, {
       key,
       bucket: this.config.bucket,
@@ -432,5 +600,59 @@ export class S3Storage {
       }
     }
     return { aborted }
+  }
+
+  /**
+   * Deletes many objects from S3 (in batches of up to 1000 keys) and then the
+   * metadata rows of the ones that were deleted. Keys that don't exist count
+   * as deleted, as S3 reports them that way.
+   */
+  async deleteObjects(
+    ctx: RunActionCtx,
+    keys: string[],
+  ): Promise<DeleteObjectsResult> {
+    const unique = [...new Set(keys)]
+    const result: DeleteObjectsResult = { deleted: [], failed: [] }
+    const client = this.getClient()
+
+    for (let i = 0; i < unique.length; i += DELETE_OBJECTS_BATCH_SIZE) {
+      const batch = unique.slice(i, i + DELETE_OBJECTS_BATCH_SIZE)
+      let errors: { key: string; code?: string; message: string }[]
+      try {
+        const response = await client.send(
+          new DeleteObjectsCommand({
+            Bucket: this.config.bucket,
+            Delete: {
+              Objects: batch.map((Key) => ({ Key })),
+              // Only report errors; everything else in the batch was deleted.
+              Quiet: true,
+            },
+          }),
+        )
+        errors = (response.Errors ?? []).map((e) => ({
+          key: e.Key ?? '',
+          code: e.Code,
+          message: e.Message ?? e.Code ?? 'Unknown error',
+        }))
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err)
+        result.failed.push(...batch.map((key) => ({ key, message })))
+        continue
+      }
+
+      const failedKeys = new Set(errors.map((e) => e.key))
+      const deleted = batch.filter((key) => !failedKeys.has(key))
+      result.failed.push(...errors)
+      result.deleted.push(...deleted)
+
+      if (deleted.length > 0) {
+        await ctx.runMutation(this.component.lib.deleteManyMetadata, {
+          keys: deleted,
+          bucket: this.config.bucket,
+        })
+      }
+    }
+
+    return result
   }
 }

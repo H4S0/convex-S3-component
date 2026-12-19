@@ -20,9 +20,12 @@ npm install @hasoo/convex-s3
 
 - Generate presigned upload URLs for direct-to-S3 uploads
 - Generate presigned download URLs for time-limited access
+- Presigned POST uploads where S3 enforces a maximum file size and content type
 - Set upload cache headers like `Cache-Control`
 - Multipart uploads for large files, with a dependency-free browser helper (progress, retries, abort)
 - Return a stable object URL alongside the signed upload URL
+- Record file metadata (size, content type) read from S3 itself
+- Delete objects from S3, one at a time or in bulk, together with their metadata
 - Works natively as a Convex component
 - Built with the official AWS SDK v3
 
@@ -32,7 +35,7 @@ npm install @hasoo/convex-s3
 
 - A [Convex](https://www.convex.dev/) project
 - An AWS account with an S3 bucket
-- AWS IAM credentials with `s3:PutObject` and `s3:GetObject` permissions
+- AWS IAM credentials with `s3:PutObject`, `s3:GetObject` and `s3:DeleteObject` permissions
 
 ## Setup
 
@@ -76,35 +79,152 @@ Add the following environment variables to your Convex dashboard or `.env.local`
 
 ### Generate a presigned upload URL
 
-Use this to let a client upload a file directly to S3 while setting cache headers on the object:
+Use this to let a client upload a file directly to S3 while setting cache headers on the object.
+
+The component doesn't expose upload functions to clients by itself: you write your own action that uses `S3Storage`, so you decide who may upload and which keys they get. For example, in `convex/files.ts`:
+
+```ts
+import { v } from "convex/values";
+import { action } from "./_generated/server";
+import { components } from "./_generated/api";
+import { S3Storage } from "@hasoo/convex-s3";
+
+// Reads the S3_* environment variables. Built per call rather than at module
+// load, so deploying doesn't fail while the variables aren't set yet.
+const storage = () => new S3Storage(components.s3);
+
+export const generateUploadUrl = action({
+  args: { fileName: v.string(), contentType: v.string() },
+  handler: async (ctx, { fileName, contentType }) => {
+    // Check ctx.auth here: this action is public.
+    const safeName = fileName.replace(/[^\w.-]+/g, "_");
+    return storage().generateUploadUrl({
+      key: `uploads/${crypto.randomUUID()}-${safeName}`,
+      contentType,
+      cacheControl: "public, max-age=31536000, immutable",
+    });
+  },
+});
+
+// Call after the upload succeeds, to record the file in the component's table.
+export const saveFile = action({
+  args: { key: v.string(), contentType: v.string(), size: v.number() },
+  handler: async (ctx, { key, contentType, size }) => {
+    await storage().syncMetadata(ctx, key, { contentType, size });
+  },
+});
+```
+
+Then upload from the client. `Content-Type` and `Cache-Control` are part of the signature, so send the same values you passed to `generateUploadUrl`:
 
 ```ts
 import { useAction } from "convex/react";
 import { api } from "../convex/_generated/api";
 
 function UploadButton({ file }: { file: File }) {
-  const getUploadUrl = useAction(api.s3.generateUploadUrl);
+  const getUploadUrl = useAction(api.files.generateUploadUrl);
+  const saveFile = useAction(api.files.saveFile);
 
   async function handleUpload() {
-    const key = `uploads/${crypto.randomUUID()}-${file.name}`;
-    const { url, publicUrl } = await getUploadUrl({
-      key,
+    const { key, url, publicUrl } = await getUploadUrl({
+      fileName: file.name,
       contentType: file.type,
-      cacheControl: "public, max-age=31536000, immutable",
     });
 
-    await fetch(url, {
+    const res = await fetch(url, {
       method: "PUT",
       body: file,
-      headers: { "Content-Type": file.type },
+      headers: {
+        "Content-Type": file.type,
+        "Cache-Control": "public, max-age=31536000, immutable",
+      },
     });
+    if (!res.ok) throw new Error(`Upload failed: ${res.status}`);
 
+    await saveFile({ key, contentType: file.type, size: file.size });
     console.log("Stable object URL:", publicUrl);
   }
 
   return <button onClick={handleUpload}>Upload</button>;
 }
 ```
+
+### Upload with size and type limits (presigned POST)
+
+A presigned PUT URL can't limit the file size: whoever holds the URL can upload a file of any size. `generateUploadPost` signs a [POST policy](https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-HTTPPOSTConstructPolicy.html) instead, and S3 itself refuses uploads that break it.
+
+In your Convex backend:
+
+```ts
+import { v } from "convex/values";
+import { action } from "./_generated/server";
+import { components } from "./_generated/api";
+import { S3Storage } from "@hasoo/convex-s3";
+
+const storage = new S3Storage(components.s3);
+
+export const generateAvatarUpload = action({
+  args: { contentType: v.string() },
+  handler: async (ctx, { contentType }) => {
+    // Check who is uploading here.
+    return storage.generateUploadPost({
+      key: `avatars/${crypto.randomUUID()}`,
+      contentType,
+      maxSize: 1024 * 1024, // 1 MB
+      allowedContentTypes: ["image/*"],
+    });
+  },
+});
+```
+
+In the browser, send the returned `fields` as a form, **with the file last** (S3 ignores fields after the file):
+
+```ts
+const { url, fields, key, publicUrl } = await generateAvatarUpload({
+  contentType: file.type,
+});
+
+const form = new FormData();
+for (const [name, value] of Object.entries(fields)) form.append(name, value);
+form.append("file", file); // must be the last field
+
+const res = await fetch(url, { method: "POST", body: form });
+if (!res.ok) {
+  // For example 400 EntityTooLarge when the file is over maxSize.
+  throw new Error(`Upload refused: ${res.status} ${await res.text()}`);
+}
+```
+
+Don't set a `Content-Type` header on the request: the browser sets `multipart/form-data` with the right boundary.
+
+| Option | Default | Description |
+|---|---|---|
+| `contentType` | required | The file's content type. Signed as an exact `Content-Type` condition |
+| `maxSize` | required | Largest accepted file, in bytes |
+| `minSize` | `1` | Smallest accepted file, in bytes. The default refuses empty files |
+| `allowedContentTypes` | any | Types the caller may ask for: exact (`application/pdf`) or wildcards (`image/*`). Parameters such as `; charset=utf-8` and letter case are ignored |
+| `key` | random UUID | Object key |
+| `cacheControl` | `defaultCacheControl` | `Cache-Control` stored with the object |
+| `contentDisposition` | none | `Content-Disposition` stored with the object |
+| `expiresIn` | `300` | Seconds the form can be used |
+
+It returns `{ url, fields, key, publicUrl }`.
+
+A POST policy can only hold one exact content type, so `allowedContentTypes` is checked by the library before signing: a type that isn't allowed throws, and nothing is signed. The requested type is then signed exactly, so the browser can't switch it afterwards. S3 also refuses the form if any signed field (`key`, `Content-Type`, …) is changed, or if a field the policy doesn't list is added.
+
+The type is what the client says it is (`file.type` comes from the file extension), not a check of the file's bytes.
+
+#### POST or PUT?
+
+| | `generateUploadPost` (POST) | `generateUploadUrl` (PUT) |
+|---|---|---|
+| Size limit enforced by S3 | Yes, `minSize`/`maxSize` | No |
+| Content type locked | Yes | Only if you pass `contentType` |
+| Browser request | `multipart/form-data` form | Raw body |
+
+Use POST for uploads from users you don't fully trust (avatars, attachments), where an unlimited file size is a problem. Use PUT when you trust the uploader or need a raw-body upload.
+
+The bucket's CORS configuration must allow `POST` for browser uploads (see [CORS Configuration](#cors-configuration)). The IAM permission is the same `s3:PutObject` that PUT uploads need.
 
 ### Generate a presigned download URL
 
@@ -116,6 +236,55 @@ const url = await storage.getSignedUrl("uploads/example.png", {
   responseContentDisposition: 'inline; filename="example.png"',
 });
 ```
+
+### Record metadata after an upload
+
+After the browser's upload to S3 succeeds, call `syncMetadata` from an action to store the file in the component's metadata table. It sends a `HEAD` request to S3 and stores the size and content type S3 reports, so a client can't record a fake size or type:
+
+```ts
+export const saveFile = action({
+  args: { key: v.string() },
+  handler: async (ctx, { key }) => {
+    const { size, contentType } = await storage.syncMetadata(ctx, key);
+  },
+});
+```
+
+The optional third argument (`{ contentType, size }`) is only used for a value S3 doesn't return. If the object doesn't exist (for example the upload failed), `syncMetadata` throws and stores nothing.
+
+### Delete files
+
+`deleteObject` deletes the object from S3 and then its metadata row. It talks to S3, so it must run in an action:
+
+```ts
+export const deleteFile = action({
+  args: { key: v.string() },
+  handler: async (ctx, { key }) => {
+    await storage.deleteObject(ctx, key);
+  },
+});
+```
+
+Deleting a key that doesn't exist is not an error.
+
+To delete many files at once, use `deleteObjects`. It sends S3 `DeleteObjects` requests of up to 1000 keys each, removes the metadata rows of the deleted keys, and tells you what happened:
+
+```ts
+const { deleted, failed } = await storage.deleteObjects(ctx, [
+  "uploads/a.png",
+  "uploads/b.png",
+]);
+// deleted: string[]
+// failed: { key: string; code?: string; message: string }[]
+```
+
+Keys in `failed` keep their metadata row, so you can retry them. S3 reports keys that didn't exist as deleted.
+
+### Upgrading to 0.5.0 (breaking change)
+
+- `deleteObject(ctx, key)` now really deletes the object from S3. Before 0.5.0 it only removed the metadata row and the file stayed in the bucket. Because it now calls S3, `ctx` must be an **action** ctx: move calls out of mutations into actions.
+- Your S3 credentials need `s3:DeleteObject` (see the IAM policy below).
+- `syncMetadata(ctx, key, metadata?)` now reads size and content type from S3 and prefers those over the values you pass. The `metadata` argument is optional. It throws if the object doesn't exist in S3.
 
 ### Use stable object URLs for caching
 
@@ -255,7 +424,7 @@ export default crons;
 
 ## AWS IAM Policy
 
-Your IAM user or role needs at least the following permissions on your bucket:
+Your IAM user or role needs at least the following permissions on your bucket (`s3:GetObject` also covers the `HEAD` request `syncMetadata` makes, and `s3:DeleteObject` covers both `deleteObject` and `deleteObjects`):
 
 ```json
 {
@@ -263,7 +432,7 @@ Your IAM user or role needs at least the following permissions on your bucket:
   "Statement": [
     {
       "Effect": "Allow",
-      "Action": ["s3:PutObject", "s3:GetObject"],
+      "Action": ["s3:PutObject", "s3:GetObject", "s3:DeleteObject"],
       "Resource": "arn:aws:s3:::your-bucket-name/*"
     }
   ]
@@ -282,7 +451,7 @@ To allow browsers to upload directly to your S3 bucket, configure CORS on the bu
 [
   {
     "AllowedHeaders": ["*"],
-    "AllowedMethods": ["GET", "PUT"],
+    "AllowedMethods": ["GET", "PUT", "POST"],
     "AllowedOrigins": ["http://localhost:3000", "https://your-production-domain.com"],
     "ExposeHeaders": ["ETag"]
   }
@@ -290,12 +459,13 @@ To allow browsers to upload directly to your S3 bucket, configure CORS on the bu
 ```
 
 `ExposeHeaders: ["ETag"]` lets the browser read each part's `ETag`, which [multipart uploads](#upload-large-files-multipart) need to complete.
+`POST` is needed only for [presigned POST uploads](#upload-with-size-and-type-limits-presigned-post).
 
 ---
 
 ## Local playground
 
-The repo includes an example app that uploads real files to a local S3-compatible server ([RustFS](https://github.com/rustfs/rustfs)) and shows them: image, video, audio, PDF, text and JSON previews, plus public, signed and download links. You don't need an AWS account, and you don't need Docker.
+The repo includes an example app that uploads real files to a local S3-compatible server ([RustFS](https://github.com/rustfs/rustfs)) and shows them: image, video, audio, PDF, text and JSON previews, plus public, signed and download links and a Delete button. An "Upload with limits" mode uses `generateUploadPost` (max 1 MB, images only) and shows S3's answer when a file is refused. You don't need an AWS account, and you don't need Docker.
 
 ```bash
 pnpm install
@@ -327,6 +497,21 @@ To point the same example at real AWS S3, Cloudflare R2 or another provider, set
 
 ---
 
+## Running tests
+
+The tests in `test/` use [Vitest](https://vitest.dev/) and [`convex-test`](https://docs.convex.dev/testing/convex-test). They upload real objects, so start the local S3 server first:
+
+```bash
+pnpm s3      # in one terminal (reuses a server that is already running)
+pnpm test    # in another
+```
+
+They use the bucket `convex-s3-test` (created if missing) under a random key prefix per run, and delete their objects afterwards. To test against another S3-compatible server, set `S3_TEST_ENDPOINT`; it must accept the `rustfsadmin` / `rustfsadmin` login.
+
+CI (`.github/workflows/ci.yml`) runs typecheck, build and the tests on every pull request and on pushes to `main`, with RustFS started in Docker.
+
+---
+
 ## Project Structure
 
 ```text
@@ -340,6 +525,7 @@ convex-S3-component/
 ├── src/
 │   ├── client.ts           # S3Storage client (published)
 │   └── browser.ts          # multipart upload helper, @hasoo/convex-s3/browser (published)
+├── test/                   # Vitest + convex-test integration tests
 ├── example/                # local playground (not published)
 │   ├── convex/             # example app's Convex functions
 │   ├── src/                # React UI
@@ -361,6 +547,7 @@ The published package builds both the library client entry and the Convex compon
 |---|---|
 | `@aws-sdk/client-s3` | AWS S3 API client |
 | `@aws-sdk/s3-request-presigner` | Presigned URL generation |
+| `@aws-sdk/s3-presigned-post` | Presigned POST policies |
 | `convex` | Convex backend framework |
 
 ---

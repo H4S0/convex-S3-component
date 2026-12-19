@@ -31,11 +31,32 @@ export const generateUploadUrl = action({
   },
 })
 
-/** Called by the browser after its PUT to S3 succeeds. */
+/**
+ * Presigned POST with limits that S3 enforces: at most 1 MB, images only.
+ * A disallowed type throws here, before anything is signed; a file that is too
+ * big is refused by S3 itself.
+ */
+export const generateUploadPost = action({
+  args: { fileName: v.string(), contentType: v.string() },
+  handler: async (_ctx, { fileName, contentType }) => {
+    const safeName = fileName.replace(/[^\w.-]+/g, '_').slice(-100)
+    return getStorage().generateUploadPost({
+      key: `uploads/${Date.now()}-${safeName}`,
+      contentType,
+      maxSize: 1024 * 1024,
+      allowedContentTypes: ['image/*'],
+    })
+  },
+})
+
+/**
+ * Called by the browser after its PUT to S3 succeeds. Size and content type
+ * are read from S3, so the browser only sends the key.
+ */
 export const saveFile = action({
-  args: { key: v.string(), contentType: v.string(), size: v.number() },
-  handler: async (ctx, { key, contentType, size }) => {
-    await getStorage().syncMetadata(ctx, key, { contentType, size })
+  args: { key: v.string() },
+  handler: async (ctx, { key }) => {
+    await getStorage().syncMetadata(ctx, key)
   },
 })
 
@@ -47,6 +68,14 @@ export const listFiles = query({
     return files
       .map((file) => ({ ...file, publicUrl: storage.getPublicUrl(file.key) }))
       .reverse()
+  },
+})
+
+/** Deletes the object from S3 and its metadata row. */
+export const deleteFile = action({
+  args: { key: v.string() },
+  handler: async (ctx, { key }) => {
+    await getStorage().deleteObject(ctx, key)
   },
 })
 

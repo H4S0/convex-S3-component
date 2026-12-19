@@ -78,6 +78,7 @@
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1019.0",
+    "@aws-sdk/s3-presigned-post": "^3.1030.0",
     "@aws-sdk/s3-request-presigner": "^3.1019.0"
   },
   "devDependencies": {
@@ -86,8 +87,8 @@
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.1",
     "concurrently": "^10.1.0",
-    "convex": "^1.32.0",
-    "convex-test": "^0.0.54",
+    "convex": "^1.52.0",
+    "convex-test": "^0.0.76",
     "fflate": "^0.8.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
