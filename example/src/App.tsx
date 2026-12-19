@@ -87,7 +87,7 @@ function Uploader() {
         throw new Error(`S3 answered ${res.status}: ${body.slice(0, 300)}`)
       }
       // 3. Record the file in the component's metadata table.
-      await saveFile({ key, contentType, size: file.size })
+      await saveFile({ key })
       update(id, { state: 'done' })
     } catch (err) {
       update(id, { state: 'error', message: err instanceof Error ? err.message : String(err) })
@@ -146,7 +146,20 @@ function Uploader() {
 
 function FileCard({ file }: { file: StoredFile }) {
   const getDownloadUrl = useAction(api.files.getDownloadUrl)
+  const deleteFile = useAction(api.files.deleteFile)
+  const [deleting, setDeleting] = useState(false)
   const name = file.key.split('/').pop() ?? file.key
+
+  async function remove() {
+    if (!window.confirm(`Delete ${name} from S3?`)) return
+    setDeleting(true)
+    try {
+      await deleteFile({ key: file.key })
+    } catch (err) {
+      setDeleting(false)
+      window.alert(`Delete failed: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
 
   async function openSigned(download: boolean) {
     // Open the tab first so popup blockers allow it, then point it at the URL.
@@ -172,6 +185,9 @@ function FileCard({ file }: { file: StoredFile }) {
           </a>
           <button onClick={() => void openSigned(false)}>Signed URL</button>
           <button onClick={() => void openSigned(true)}>Download</button>
+          <button className="danger" disabled={deleting} onClick={() => void remove()}>
+            {deleting ? 'Deleting…' : 'Delete'}
+          </button>
         </div>
       </div>
     </article>
