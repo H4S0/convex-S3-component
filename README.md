@@ -75,29 +75,69 @@ Add the following environment variables to your Convex dashboard or `.env.local`
 
 ### Generate a presigned upload URL
 
-Use this to let a client upload a file directly to S3 while setting cache headers on the object:
+Use this to let a client upload a file directly to S3 while setting cache headers on the object.
+
+The component doesn't expose upload functions to clients by itself: you write your own action that uses `S3Storage`, so you decide who may upload and which keys they get. For example, in `convex/files.ts`:
+
+```ts
+import { v } from "convex/values";
+import { action } from "./_generated/server";
+import { components } from "./_generated/api";
+import { S3Storage } from "@hasoo/convex-s3";
+
+// Reads the S3_* environment variables. Built per call rather than at module
+// load, so deploying doesn't fail while the variables aren't set yet.
+const storage = () => new S3Storage(components.s3);
+
+export const generateUploadUrl = action({
+  args: { fileName: v.string(), contentType: v.string() },
+  handler: async (ctx, { fileName, contentType }) => {
+    // Check ctx.auth here: this action is public.
+    const safeName = fileName.replace(/[^\w.-]+/g, "_");
+    return storage().generateUploadUrl({
+      key: `uploads/${crypto.randomUUID()}-${safeName}`,
+      contentType,
+      cacheControl: "public, max-age=31536000, immutable",
+    });
+  },
+});
+
+// Call after the upload succeeds, to record the file in the component's table.
+export const saveFile = action({
+  args: { key: v.string(), contentType: v.string(), size: v.number() },
+  handler: async (ctx, { key, contentType, size }) => {
+    await storage().syncMetadata(ctx, key, { contentType, size });
+  },
+});
+```
+
+Then upload from the client. `Content-Type` and `Cache-Control` are part of the signature, so send the same values you passed to `generateUploadUrl`:
 
 ```ts
 import { useAction } from "convex/react";
 import { api } from "../convex/_generated/api";
 
 function UploadButton({ file }: { file: File }) {
-  const getUploadUrl = useAction(api.s3.generateUploadUrl);
+  const getUploadUrl = useAction(api.files.generateUploadUrl);
+  const saveFile = useAction(api.files.saveFile);
 
   async function handleUpload() {
-    const key = `uploads/${crypto.randomUUID()}-${file.name}`;
-    const { url, publicUrl } = await getUploadUrl({
-      key,
+    const { key, url, publicUrl } = await getUploadUrl({
+      fileName: file.name,
       contentType: file.type,
-      cacheControl: "public, max-age=31536000, immutable",
     });
 
-    await fetch(url, {
+    const res = await fetch(url, {
       method: "PUT",
       body: file,
-      headers: { "Content-Type": file.type },
+      headers: {
+        "Content-Type": file.type,
+        "Cache-Control": "public, max-age=31536000, immutable",
+      },
     });
+    if (!res.ok) throw new Error(`Upload failed: ${res.status}`);
 
+    await saveFile({ key, contentType: file.type, size: file.size });
     console.log("Stable object URL:", publicUrl);
   }
 
@@ -212,6 +252,21 @@ To point the same example at real AWS S3, Cloudflare R2 or another provider, set
 
 ---
 
+## Running tests
+
+The tests in `test/` use [Vitest](https://vitest.dev/) and [`convex-test`](https://docs.convex.dev/testing/convex-test). They upload real objects, so start the local S3 server first:
+
+```bash
+pnpm s3      # in one terminal (reuses a server that is already running)
+pnpm test    # in another
+```
+
+They use the bucket `convex-s3-test` (created if missing) under a random key prefix per run, and delete their objects afterwards. To test against another S3-compatible server, set `S3_TEST_ENDPOINT`; it must accept the `rustfsadmin` / `rustfsadmin` login.
+
+CI (`.github/workflows/ci.yml`) runs typecheck, build and the tests on every pull request and on pushes to `main`, with RustFS started in Docker.
+
+---
+
 ## Project Structure
 
 ```text
@@ -223,6 +278,7 @@ convex-S3-component/
 │   └── _generated/
 ├── src/
 │   └── client.ts           # S3Storage client (published)
+├── test/                   # Vitest + convex-test integration tests
 ├── example/                # local playground (not published)
 │   ├── convex/             # example app's Convex functions
 │   ├── src/                # React UI

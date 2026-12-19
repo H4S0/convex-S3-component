@@ -14,6 +14,6 @@
     "noEmit": true,
     "types": ["node"]
   },
-  "include": ["client.ts", "src/**/*.ts", "convex/**/*.ts"],
+  "include": ["client.ts", "src/**/*.ts", "convex/**/*.ts", "test/**/*.ts", "vitest.config.ts"],
   "exclude": ["dist", "node_modules"]
 }
