@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { useAction, useQuery } from 'convex/react'
 import { api } from '../convex/_generated/api'
+// In your own app this would be: import { uploadMultipart } from '@hasoo/convex-s3/browser'
+import { uploadMultipart } from '../../src/browser'
 
 type StoredFile = {
   key: string
@@ -40,6 +42,8 @@ export function App() {
       </header>
 
       <Uploader />
+
+      <LargeUploader />
 
       <section>
         <h2>Files {files && <span className="muted">({files.length})</span>}</h2>
@@ -139,6 +143,101 @@ function Uploader() {
             </li>
           ))}
         </ul>
+      )}
+    </section>
+  )
+}
+
+type LargeUpload = {
+  name: string
+  state: 'uploading' | 'done' | 'error' | 'cancelled'
+  fraction: number
+  parts: string
+  message?: string
+}
+
+/** Uploads one big file in parts (multipart upload) with a progress bar. */
+function LargeUploader() {
+  const createUpload = useAction(api.files.createMultipartUpload)
+  const getPartUrls = useAction(api.files.getMultipartPartUrls)
+  const completeUpload = useAction(api.files.completeMultipartUpload)
+  const abortUpload = useAction(api.files.abortMultipartUpload)
+  const [upload, setUpload] = useState<LargeUpload>()
+  const controller = useRef<AbortController>(undefined)
+  const inputRef = useRef<HTMLInputElement>(null)
+
+  async function start(file: File) {
+    const abort = new AbortController()
+    controller.current = abort
+    setUpload({ name: file.name, state: 'uploading', fraction: 0, parts: '' })
+    const contentType = file.type || 'application/octet-stream'
+    try {
+      await uploadMultipart(file, {
+        create: () => createUpload({ fileName: file.name, contentType }),
+        getPartUrls,
+        complete: completeUpload,
+        abort: abortUpload,
+        signal: abort.signal,
+        onProgress: (p) =>
+          setUpload((u) =>
+            u && {
+              ...u,
+              fraction: p.fraction,
+              parts: `${p.completedParts}/${p.totalParts} parts`,
+            },
+          ),
+      })
+      setUpload((u) => u && { ...u, state: 'done', fraction: 1 })
+    } catch (err) {
+      setUpload(
+        (u) =>
+          u && {
+            ...u,
+            state: abort.signal.aborted ? 'cancelled' : 'error',
+            message: err instanceof Error ? err.message : String(err),
+          },
+      )
+    }
+  }
+
+  const busy = upload?.state === 'uploading'
+  return (
+    <section className="large-upload">
+      <h2>Large file (multipart upload)</h2>
+      <p className="muted">
+        The browser sends the file to S3 in 8 MiB parts, 4 at a time, and retries failed parts.
+        Try a file of 20 MB or more.
+      </p>
+      <div className="actions">
+        <button disabled={busy} onClick={() => inputRef.current?.click()}>
+          Choose a large file
+        </button>
+        {busy && <button onClick={() => controller.current?.abort()}>Cancel</button>}
+      </div>
+      <input
+        ref={inputRef}
+        type="file"
+        hidden
+        onChange={(e) => {
+          const file = e.target.files?.[0]
+          if (file) void start(file)
+          e.target.value = ''
+        }}
+      />
+      {upload && (
+        <div className={`large-progress ${upload.state}`}>
+          <span>{upload.name}</span>
+          <progress value={upload.fraction} max={1} />
+          <span>
+            {upload.state === 'uploading'
+              ? `${Math.round(upload.fraction * 100)}% · ${upload.parts}`
+              : upload.state === 'done'
+                ? 'uploaded'
+                : upload.state === 'cancelled'
+                  ? 'cancelled'
+                  : upload.message}
+          </span>
+        </div>
       )}
     </section>
   )
