@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - run: pnpm run typecheck
+
+      - run: pnpm run build
+
+      # Same script as `pnpm s3` locally, forced onto the Docker path
+      # (example/docker-compose.yml). It returns once RustFS is healthy.
+      - name: Start local S3 (RustFS in Docker)
+        run: node example/scripts/local-s3.mjs --docker
+
+      - run: pnpm test
+
+      - name: RustFS logs
+        if: failure()
+        run: docker compose -f example/docker-compose.yml logs --no-color --tail 200
