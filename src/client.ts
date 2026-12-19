@@ -430,7 +430,7 @@ export class S3Storage {
 
   /** Starts a multipart upload. Run it from an action. */
   async createMultipartUpload(
-    ctx: RunMutationCtx,
+    ctx: RunActionCtx,
     options: CreateMultipartUploadOptions,
   ): Promise<{ key: string; uploadId: string }> {
     const key = options.key ?? crypto.randomUUID()
@@ -491,7 +491,7 @@ export class S3Storage {
    * content type as S3 reports them). Run it from an action.
    */
   async completeMultipartUpload(
-    ctx: RunMutationCtx,
+    ctx: RunActionCtx,
     options: { key: string; uploadId: string; parts: CompletedPart[] },
   ): Promise<{
     key: string
@@ -545,7 +545,7 @@ export class S3Storage {
    * an upload that no longer exists is not an error. Run it from an action.
    */
   async abortMultipartUpload(
-    ctx: RunMutationCtx,
+    ctx: RunActionCtx,
     options: { key: string; uploadId: string },
   ): Promise<void> {
     try {
@@ -583,7 +583,7 @@ export class S3Storage {
    * Convex cron. Returns how many uploads were aborted.
    */
   async abortStaleUploads(
-    ctx: RunMutationCtx,
+    ctx: RunActionCtx,
     options: { olderThanMs: number },
   ): Promise<{ aborted: number }> {
     const startedBefore = Date.now() - options.olderThanMs
