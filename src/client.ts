@@ -4,6 +4,7 @@ import {
   GetObjectCommand,
   DeleteObjectCommand,
   DeleteObjectsCommand,
+  HeadObjectCommand,
 } from '@aws-sdk/client-s3'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import type {
@@ -48,6 +49,20 @@ export interface DeleteObjectsResult {
 
 /** S3 accepts at most 1000 keys per DeleteObjects request. */
 const DELETE_OBJECTS_BATCH_SIZE = 1000
+
+function isNotFoundError(err: unknown): boolean {
+  const e = err as {
+    name?: string
+    Code?: string
+    $metadata?: { httpStatusCode?: number }
+  }
+  return (
+    e?.name === 'NotFound' ||
+    e?.name === 'NoSuchKey' ||
+    e?.Code === 'NoSuchKey' ||
+    e?.$metadata?.httpStatusCode === 404
+  )
+}
 
 type RunQueryCtx = {
   runQuery: GenericQueryCtx<GenericDataModel>['runQuery']
@@ -205,17 +220,44 @@ export class S3Storage {
     )
   }
 
+  /**
+   * Records an uploaded object in the metadata table. Size and content type
+   * are read from S3 with a HEAD request, so they can't be faked by the
+   * client. `metadata` is only a fallback for values S3 doesn't return.
+   * Throws if the object doesn't exist.
+   */
   async syncMetadata(
     ctx: RunActionCtx,
     key: string,
-    metadata: { contentType: string; size: number },
-  ) {
-    await ctx.runMutation(this.component.lib.upsertMetadata, {
+    metadata?: { contentType?: string; size?: number },
+  ): Promise<{
+    key: string
+    bucket: string
+    contentType?: string
+    size?: number
+  }> {
+    let head
+    try {
+      head = await this.getClient().send(
+        new HeadObjectCommand({ Bucket: this.config.bucket, Key: key }),
+      )
+    } catch (err) {
+      if (isNotFoundError(err)) {
+        throw new Error(
+          `Cannot sync metadata: object "${key}" does not exist in bucket "${this.config.bucket}". ` +
+            `Call syncMetadata only after the upload has finished.`,
+        )
+      }
+      throw err
+    }
+    const record = {
       key,
       bucket: this.config.bucket,
-      contentType: metadata.contentType,
-      size: metadata.size,
-    })
+      contentType: head.ContentType ?? metadata?.contentType,
+      size: head.ContentLength ?? metadata?.size,
+    }
+    await ctx.runMutation(this.component.lib.upsertMetadata, record)
+    return record
   }
 
   async getMetadata(ctx: RunQueryCtx, key: string) {
