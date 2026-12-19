@@ -4,6 +4,7 @@ import {
   GetObjectCommand,
 } from '@aws-sdk/client-s3'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
+import { createPresignedPost } from '@aws-sdk/s3-presigned-post'
 import type {
   GenericActionCtx,
   GenericMutationCtx,
@@ -30,6 +31,36 @@ export interface UploadUrlOptions {
   expiresIn?: number
 }
 
+export interface UploadPostOptions {
+  /** Object key. Defaults to a random UUID. */
+  key?: string
+  /** Content type of the file. Signed as an exact `Content-Type` condition. */
+  contentType: string
+  /** Largest accepted file, in bytes. S3 rejects anything bigger. */
+  maxSize: number
+  /** Smallest accepted file, in bytes. Defaults to 1, so empty files are rejected. */
+  minSize?: number
+  /**
+   * Content types the caller may ask for: exact types (`application/pdf`),
+   * wildcards (`image/*`) or `*` for any type. Checked before signing.
+   */
+  allowedContentTypes?: string[]
+  /** Falls back to `defaultCacheControl`. */
+  cacheControl?: string
+  contentDisposition?: string
+  /** Seconds the form stays valid. Defaults to 300. */
+  expiresIn?: number
+}
+
+export interface UploadPost {
+  /** URL to POST the form to. */
+  url: string
+  /** Form fields to send before the `file` field, unchanged. */
+  fields: Record<string, string>
+  key: string
+  publicUrl: string
+}
+
 export interface DownloadUrlOptions {
   expiresIn?: number
   responseCacheControl?: string
@@ -54,6 +85,21 @@ type ResolvedS3Config = Required<
   Omit<S3Config, 'publicBaseUrl' | 'defaultCacheControl' | 'endpoint'>
 > &
   Pick<S3Config, 'publicBaseUrl' | 'defaultCacheControl' | 'endpoint'>
+
+/** The media type without parameters, lowercased: `Text/Plain; charset=utf-8` → `text/plain`. */
+function mediaType(contentType: string): string {
+  return contentType.split(';')[0]!.trim().toLowerCase()
+}
+
+function isContentTypeAllowed(contentType: string, allowed: string[]): boolean {
+  const type = mediaType(contentType)
+  return allowed.some((pattern) => {
+    const wanted = mediaType(pattern)
+    if (wanted === '*' || wanted === '*/*') return true
+    if (wanted.endsWith('/*')) return type.startsWith(wanted.slice(0, -1))
+    return type === wanted
+  })
+}
 
 function validateS3Config(config: ResolvedS3Config): void {
   const missing: string[] = []
@@ -168,6 +214,68 @@ export class S3Storage {
       { expiresIn: options.expiresIn ?? 300 },
     )
     return { key: objectKey, url, publicUrl: this.getPublicUrl(objectKey) }
+  }
+
+  /**
+   * Presigned POST upload where S3 itself enforces the limits: file size
+   * (`content-length-range`) and an exact `Content-Type`. Unlike a presigned
+   * PUT URL, the client can't upload a bigger file or switch the type.
+   *
+   * The browser sends `fields` as `multipart/form-data`, with the file as the
+   * last field.
+   */
+  async generateUploadPost(options: UploadPostOptions): Promise<UploadPost> {
+    const { contentType, maxSize, allowedContentTypes } = options
+    const minSize = options.minSize ?? 1
+
+    if (!contentType) {
+      throw new Error('generateUploadPost: contentType is required.')
+    }
+    if (!Number.isSafeInteger(maxSize) || maxSize < 1) {
+      throw new Error(
+        `generateUploadPost: maxSize must be a positive whole number of bytes, got ${maxSize}.`,
+      )
+    }
+    if (!Number.isSafeInteger(minSize) || minSize < 0 || minSize > maxSize) {
+      throw new Error(
+        `generateUploadPost: minSize must be a whole number of bytes between 0 and maxSize (${maxSize}), got ${minSize}.`,
+      )
+    }
+    // A POST policy holds one condition per field, so we can't sign "any of
+    // these types". Check the requested type here, then sign it exactly.
+    if (
+      allowedContentTypes &&
+      !isContentTypeAllowed(contentType, allowedContentTypes)
+    ) {
+      throw new Error(
+        `Content type "${contentType}" is not allowed. Allowed: ${allowedContentTypes.join(', ')}.`,
+      )
+    }
+
+    const objectKey = options.key ?? crypto.randomUUID()
+    const cacheControl = options.cacheControl ?? this.config.defaultCacheControl
+    const fields: Record<string, string> = { 'Content-Type': contentType }
+    if (cacheControl) fields['Cache-Control'] = cacheControl
+    if (options.contentDisposition) {
+      fields['Content-Disposition'] = options.contentDisposition
+    }
+
+    const { url, fields: signedFields } = await createPresignedPost(
+      this.getClient(),
+      {
+        Bucket: this.config.bucket,
+        Key: objectKey,
+        Fields: fields,
+        Conditions: [['content-length-range', minSize, maxSize]],
+        Expires: options.expiresIn ?? 300,
+      },
+    )
+    return {
+      url,
+      fields: signedFields,
+      key: objectKey,
+      publicUrl: this.getPublicUrl(objectKey),
+    }
   }
 
   async getSignedUrl(key: string, expiresIn?: number): Promise<string>
