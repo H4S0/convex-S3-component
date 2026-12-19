@@ -20,6 +20,7 @@ npm install @hasoo/convex-s3
 
 - Generate presigned upload URLs for direct-to-S3 uploads
 - Generate presigned download URLs for time-limited access
+- Presigned POST uploads where S3 enforces a maximum file size and content type
 - Set upload cache headers like `Cache-Control`
 - Return a stable object URL alongside the signed upload URL
 - Record file metadata (size, content type) read from S3 itself
@@ -147,6 +148,83 @@ function UploadButton({ file }: { file: File }) {
 }
 ```
 
+### Upload with size and type limits (presigned POST)
+
+A presigned PUT URL can't limit the file size: whoever holds the URL can upload a file of any size. `generateUploadPost` signs a [POST policy](https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-HTTPPOSTConstructPolicy.html) instead, and S3 itself refuses uploads that break it.
+
+In your Convex backend:
+
+```ts
+import { v } from "convex/values";
+import { action } from "./_generated/server";
+import { components } from "./_generated/api";
+import { S3Storage } from "@hasoo/convex-s3";
+
+const storage = new S3Storage(components.s3);
+
+export const generateAvatarUpload = action({
+  args: { contentType: v.string() },
+  handler: async (ctx, { contentType }) => {
+    // Check who is uploading here.
+    return storage.generateUploadPost({
+      key: `avatars/${crypto.randomUUID()}`,
+      contentType,
+      maxSize: 1024 * 1024, // 1 MB
+      allowedContentTypes: ["image/*"],
+    });
+  },
+});
+```
+
+In the browser, send the returned `fields` as a form, **with the file last** (S3 ignores fields after the file):
+
+```ts
+const { url, fields, key, publicUrl } = await generateAvatarUpload({
+  contentType: file.type,
+});
+
+const form = new FormData();
+for (const [name, value] of Object.entries(fields)) form.append(name, value);
+form.append("file", file); // must be the last field
+
+const res = await fetch(url, { method: "POST", body: form });
+if (!res.ok) {
+  // For example 400 EntityTooLarge when the file is over maxSize.
+  throw new Error(`Upload refused: ${res.status} ${await res.text()}`);
+}
+```
+
+Don't set a `Content-Type` header on the request: the browser sets `multipart/form-data` with the right boundary.
+
+| Option | Default | Description |
+|---|---|---|
+| `contentType` | required | The file's content type. Signed as an exact `Content-Type` condition |
+| `maxSize` | required | Largest accepted file, in bytes |
+| `minSize` | `1` | Smallest accepted file, in bytes. The default refuses empty files |
+| `allowedContentTypes` | any | Types the caller may ask for: exact (`application/pdf`) or wildcards (`image/*`). Parameters such as `; charset=utf-8` and letter case are ignored |
+| `key` | random UUID | Object key |
+| `cacheControl` | `defaultCacheControl` | `Cache-Control` stored with the object |
+| `contentDisposition` | none | `Content-Disposition` stored with the object |
+| `expiresIn` | `300` | Seconds the form can be used |
+
+It returns `{ url, fields, key, publicUrl }`.
+
+A POST policy can only hold one exact content type, so `allowedContentTypes` is checked by the library before signing: a type that isn't allowed throws, and nothing is signed. The requested type is then signed exactly, so the browser can't switch it afterwards. S3 also refuses the form if any signed field (`key`, `Content-Type`, …) is changed, or if a field the policy doesn't list is added.
+
+The type is what the client says it is (`file.type` comes from the file extension), not a check of the file's bytes.
+
+#### POST or PUT?
+
+| | `generateUploadPost` (POST) | `generateUploadUrl` (PUT) |
+|---|---|---|
+| Size limit enforced by S3 | Yes, `minSize`/`maxSize` | No |
+| Content type locked | Yes | Only if you pass `contentType` |
+| Browser request | `multipart/form-data` form | Raw body |
+
+Use POST for uploads from users you don't fully trust (avatars, attachments), where an unlimited file size is a problem. Use PUT when you trust the uploader or need a raw-body upload.
+
+The bucket's CORS configuration must allow `POST` for browser uploads (see [CORS Configuration](#cors-configuration)). The IAM permission is the same `s3:PutObject` that PUT uploads need.
+
 ### Generate a presigned download URL
 
 Use this when you need secure, expiring access to a stored file:
@@ -260,18 +338,20 @@ To allow browsers to upload directly to your S3 bucket, configure CORS on the bu
 [
   {
     "AllowedHeaders": ["*"],
-    "AllowedMethods": ["GET", "PUT"],
+    "AllowedMethods": ["GET", "PUT", "POST"],
     "AllowedOrigins": ["http://localhost:3000", "https://your-production-domain.com"],
     "ExposeHeaders": []
   }
 ]
 ```
 
+`POST` is needed only for [presigned POST uploads](#upload-with-size-and-type-limits-presigned-post).
+
 ---
 
 ## Local playground
 
-The repo includes an example app that uploads real files to a local S3-compatible server ([RustFS](https://github.com/rustfs/rustfs)) and shows them: image, video, audio, PDF, text and JSON previews, plus public, signed and download links and a Delete button. You don't need an AWS account, and you don't need Docker.
+The repo includes an example app that uploads real files to a local S3-compatible server ([RustFS](https://github.com/rustfs/rustfs)) and shows them: image, video, audio, PDF, text and JSON previews, plus public, signed and download links and a Delete button. An "Upload with limits" mode uses `generateUploadPost` (max 1 MB, images only) and shows S3's answer when a file is refused. You don't need an AWS account, and you don't need Docker.
 
 ```bash
 pnpm install
@@ -351,6 +431,7 @@ The published package builds both the library client entry and the Convex compon
 |---|---|
 | `@aws-sdk/client-s3` | AWS S3 API client |
 | `@aws-sdk/s3-request-presigner` | Presigned URL generation |
+| `@aws-sdk/s3-presigned-post` | Presigned POST policies |
 | `convex` | Convex backend framework |
 
 ---
