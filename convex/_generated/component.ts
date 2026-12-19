@@ -24,18 +24,18 @@ import type { FunctionReference } from "convex/server";
 export type ComponentApi<Name extends string | undefined = string | undefined> =
   {
     lib: {
-      deleteMetadata: FunctionReference<
-        "mutation",
-        "internal",
-        { bucket: string; key: string },
-        null,
-        Name
-      >;
       deleteManyMetadata: FunctionReference<
         "mutation",
         "internal",
         { bucket: string; keys: Array<string> },
         { deleted: number },
+        Name
+      >;
+      deleteMetadata: FunctionReference<
+        "mutation",
+        "internal",
+        { bucket: string; key: string },
+        null,
         Name
       >;
       getMetadata: FunctionReference<
