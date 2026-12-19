@@ -252,6 +252,21 @@ To point the same example at real AWS S3, Cloudflare R2 or another provider, set
 
 ---
 
+## Running tests
+
+The tests in `test/` use [Vitest](https://vitest.dev/) and [`convex-test`](https://docs.convex.dev/testing/convex-test). They upload real objects, so start the local S3 server first:
+
+```bash
+pnpm s3      # in one terminal (reuses a server that is already running)
+pnpm test    # in another
+```
+
+They use the bucket `convex-s3-test` (created if missing) under a random key prefix per run, and delete their objects afterwards. To test against another S3-compatible server, set `S3_TEST_ENDPOINT`; it must accept the `rustfsadmin` / `rustfsadmin` login.
+
+CI (`.github/workflows/ci.yml`) runs typecheck, build and the tests on every pull request and on pushes to `main`, with RustFS started in Docker.
+
+---
+
 ## Project Structure
 
 ```text
@@ -263,6 +278,7 @@ convex-S3-component/
 │   └── _generated/
 ├── src/
 │   └── client.ts           # S3Storage client (published)
+├── test/                   # Vitest + convex-test integration tests
 ├── example/                # local playground (not published)
 │   ├── convex/             # example app's Convex functions
 │   ├── src/                # React UI
