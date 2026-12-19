@@ -31,6 +31,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         null,
         Name
       >;
+      deleteManyMetadata: FunctionReference<
+        "mutation",
+        "internal",
+        { bucket: string; keys: Array<string> },
+        { deleted: number },
+        Name
+      >;
       getMetadata: FunctionReference<
         "query",
         "internal",
