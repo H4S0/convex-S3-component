@@ -91,3 +91,38 @@ export const getDownloadUrl = action({
     })
   },
 })
+
+// --- Multipart uploads for large files ---------------------------------
+// The browser splits the file into parts and uploads them straight to S3
+// (see uploadMultipart in src/browser.ts); these actions start, sign, finish
+// and cancel the upload.
+
+export const createMultipartUpload = action({
+  args: { fileName: v.string(), contentType: v.string() },
+  handler: async (ctx, { fileName, contentType }) => {
+    const safeName = fileName.replace(/[^\w.-]+/g, '_').slice(-100)
+    return getStorage().createMultipartUpload(ctx, {
+      key: `uploads/${Date.now()}-${safeName}`,
+      contentType,
+    })
+  },
+})
+
+export const getMultipartPartUrls = action({
+  args: { key: v.string(), uploadId: v.string(), partNumbers: v.array(v.number()) },
+  handler: async (_ctx, args) => getStorage().getMultipartPartUrls(args),
+})
+
+export const completeMultipartUpload = action({
+  args: {
+    key: v.string(),
+    uploadId: v.string(),
+    parts: v.array(v.object({ partNumber: v.number(), etag: v.string() })),
+  },
+  handler: async (ctx, args) => getStorage().completeMultipartUpload(ctx, args),
+})
+
+export const abortMultipartUpload = action({
+  args: { key: v.string(), uploadId: v.string() },
+  handler: async (ctx, args) => getStorage().abortMultipartUpload(ctx, args),
+})

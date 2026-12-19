@@ -22,6 +22,7 @@ npm install @hasoo/convex-s3
 - Generate presigned download URLs for time-limited access
 - Presigned POST uploads where S3 enforces a maximum file size and content type
 - Set upload cache headers like `Cache-Control`
+- Multipart uploads for large files, with a dependency-free browser helper (progress, retries, abort)
 - Return a stable object URL alongside the signed upload URL
 - Record file metadata (size, content type) read from S3 itself
 - Delete objects from S3, one at a time or in bulk, together with their metadata
@@ -309,6 +310,116 @@ const { key, publicUrl } = await storage.generateUploadUrl({
 
 `publicUrl` stays the same for a given object key, which makes it a much better cache key than a presigned download URL that rotates over time.
 
+### Upload large files (multipart)
+
+A single presigned PUT is limited to 5 GB and can't resume or show per-part progress. For large files, use a multipart upload: the browser splits the file into parts and uploads them straight to S3 in parallel, each with its own presigned URL. Convex only starts, signs and finishes the upload; the bytes never pass through it.
+
+The flow:
+
+1. `createMultipartUpload(ctx, { key?, contentType, cacheControl?, contentDisposition? })` starts the upload and returns `{ key, uploadId }`. The upload is recorded in the component's `uploads` table.
+2. `getMultipartPartUrls({ key, uploadId, partNumbers, expiresIn? })` returns a presigned `PUT` URL per part number (1 to 10,000; URLs last 1 hour by default).
+3. The browser `PUT`s each part and reads the `ETag` response header. Every part except the last must be **at least 5 MiB**, or S3 rejects the upload when it is completed.
+4. `completeMultipartUpload(ctx, { key, uploadId, parts: [{ partNumber, etag }] })` assembles the object, reads its size and content type with `HeadObject`, records the metadata and removes the `uploads` record. It returns `{ key, size, contentType, publicUrl }`.
+5. On failure, `abortMultipartUpload(ctx, { key, uploadId })` tells S3 to delete the parts uploaded so far.
+
+The bucket's CORS configuration must expose the `ETag` header (`"ExposeHeaders": ["ETag"]`, see [CORS Configuration](#cors-configuration)). Without it the browser can't read the part ETags and the upload can't be completed.
+
+Expose the steps as actions:
+
+```ts
+// convex/files.ts
+import { action } from "./_generated/server";
+import { v } from "convex/values";
+import { components } from "./_generated/api";
+import { S3Storage } from "@hasoo/convex-s3";
+
+const storage = new S3Storage(components.s3);
+
+export const createMultipartUpload = action({
+  args: { contentType: v.string() },
+  handler: (ctx, { contentType }) =>
+    storage.createMultipartUpload(ctx, {
+      key: `uploads/${crypto.randomUUID()}`,
+      contentType,
+    }),
+});
+
+export const getMultipartPartUrls = action({
+  args: { key: v.string(), uploadId: v.string(), partNumbers: v.array(v.number()) },
+  handler: (_ctx, args) => storage.getMultipartPartUrls(args),
+});
+
+export const completeMultipartUpload = action({
+  args: {
+    key: v.string(),
+    uploadId: v.string(),
+    parts: v.array(v.object({ partNumber: v.number(), etag: v.string() })),
+  },
+  handler: (ctx, args) => storage.completeMultipartUpload(ctx, args),
+});
+
+export const abortMultipartUpload = action({
+  args: { key: v.string(), uploadId: v.string() },
+  handler: (ctx, args) => storage.abortMultipartUpload(ctx, args),
+});
+```
+
+Then upload from the browser with `uploadMultipart` from `@hasoo/convex-s3/browser`. It has no dependencies and works with any framework. It splits the file into parts (8 MiB by default, never less than 5 MiB), uploads 4 at a time, retries a failed part 3 times, reports progress, and aborts the upload if a part keeps failing or you cancel it:
+
+```ts
+import { useAction } from "convex/react";
+import { uploadMultipart } from "@hasoo/convex-s3/browser";
+import { api } from "../convex/_generated/api";
+
+function useLargeUpload() {
+  const create = useAction(api.files.createMultipartUpload);
+  const getPartUrls = useAction(api.files.getMultipartPartUrls);
+  const complete = useAction(api.files.completeMultipartUpload);
+  const abort = useAction(api.files.abortMultipartUpload);
+
+  return (file: File, signal?: AbortSignal) =>
+    uploadMultipart(file, {
+      create: () => create({ contentType: file.type || "application/octet-stream" }),
+      getPartUrls,
+      complete,
+      abort,
+      signal,
+      // Optional: partSize (bytes, at least 5 MiB), concurrency (4), retries (3)
+      onProgress: ({ fraction }) => console.log(`${Math.round(fraction * 100)}%`),
+    });
+}
+```
+
+`uploadMultipart` resolves with whatever `complete` returns.
+
+### Clean up abandoned multipart uploads
+
+If a tab is closed mid-upload, S3 keeps the uploaded parts, and bills for them, until the upload is aborted. Every upload started with `createMultipartUpload` stays in the component's `uploads` table until it is completed or aborted, so you can abort the old ones on a schedule with `abortStaleUploads`:
+
+```ts
+// convex/files.ts
+import { internalAction } from "./_generated/server";
+
+export const abortStaleUploads = internalAction({
+  args: {},
+  handler: (ctx) =>
+    // Abort uploads started more than 24 hours ago.
+    storage.abortStaleUploads(ctx, { olderThanMs: 24 * 60 * 60 * 1000 }),
+});
+```
+
+```ts
+// convex/crons.ts
+import { cronJobs } from "convex/server";
+import { internal } from "./_generated/api";
+
+const crons = cronJobs();
+crons.hourly("abort stale S3 uploads", { minuteUTC: 0 }, internal.files.abortStaleUploads);
+export default crons;
+```
+
+`listPendingUploads(ctx, { olderThanMs?, limit? })` lists the uploads still in progress. Only uploads started through this component are tracked; an S3 [lifecycle rule](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpu-abort-incomplete-mpu-lifecycle-config.html) (`AbortIncompleteMultipartUpload`) is a good safety net for everything else.
+
 ---
 
 ## AWS IAM Policy
@@ -328,6 +439,8 @@ Your IAM user or role needs at least the following permissions on your bucket (`
 }
 ```
 
+Multipart uploads also need `s3:AbortMultipartUpload` to cancel uploads. Creating, uploading and completing parts is covered by `s3:PutObject`, and `HeadObject` by `s3:GetObject`.
+
 ---
 
 ## CORS Configuration
@@ -340,11 +453,12 @@ To allow browsers to upload directly to your S3 bucket, configure CORS on the bu
     "AllowedHeaders": ["*"],
     "AllowedMethods": ["GET", "PUT", "POST"],
     "AllowedOrigins": ["http://localhost:3000", "https://your-production-domain.com"],
-    "ExposeHeaders": []
+    "ExposeHeaders": ["ETag"]
   }
 ]
 ```
 
+`ExposeHeaders: ["ETag"]` lets the browser read each part's `ETag`, which [multipart uploads](#upload-large-files-multipart) need to complete.
 `POST` is needed only for [presigned POST uploads](#upload-with-size-and-type-limits-presigned-post).
 
 ---
@@ -405,10 +519,12 @@ convex-S3-component/
 ├── convex/                 # the component (published)
 │   ├── convex.config.ts
 │   ├── lib.ts
+│   ├── uploads.ts          # in-progress multipart uploads
 │   ├── schema.ts
 │   └── _generated/
 ├── src/
-│   └── client.ts           # S3Storage client (published)
+│   ├── client.ts           # S3Storage client (published)
+│   └── browser.ts          # multipart upload helper, @hasoo/convex-s3/browser (published)
 ├── test/                   # Vitest + convex-test integration tests
 ├── example/                # local playground (not published)
 │   ├── convex/             # example app's Convex functions

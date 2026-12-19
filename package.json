@@ -36,6 +36,10 @@
       "types": "./dist/client.d.ts",
       "default": "./dist/client.js"
     },
+    "./browser": {
+      "types": "./dist/src/browser.d.ts",
+      "default": "./dist/src/browser.js"
+    },
     "./convex.config": {
       "types": "./dist/convex/convex.config.d.ts",
       "default": "./dist/convex/convex.config.js"

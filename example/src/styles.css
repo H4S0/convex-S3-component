@@ -181,6 +181,36 @@ a {
   border-color: #2955c8;
 }
 
+.large-upload .actions {
+  display: flex;
+  gap: 8px;
+}
+
+.large-progress {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 2fr auto;
+  align-items: center;
+  gap: 12px;
+  margin-top: 12px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: #fff;
+  font-size: 14px;
+}
+
+.large-progress progress {
+  width: 100%;
+}
+
+.large-progress.done span:last-child {
+  color: #24804a;
+}
+
+.large-progress.error span:last-child {
+  color: #b3261e;
+  word-break: break-word;
+}
+
 .mode {
   margin: 24px 0 0;
   border: 1px solid #d9dad4;

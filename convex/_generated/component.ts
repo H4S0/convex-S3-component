@@ -70,4 +70,46 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         Name
       >;
     };
+    uploads: {
+      finishUpload: FunctionReference<
+        "mutation",
+        "internal",
+        { bucket: string; uploadId: string },
+        null,
+        Name
+      >;
+      getUpload: FunctionReference<
+        "query",
+        "internal",
+        { bucket: string; uploadId: string },
+        {
+          bucket: string;
+          contentType?: string;
+          createdAt: number;
+          key: string;
+          uploadId: string;
+        } | null,
+        Name
+      >;
+      listStaleUploads: FunctionReference<
+        "query",
+        "internal",
+        { bucket: string; limit?: number; startedBefore: number },
+        Array<{
+          bucket: string;
+          contentType?: string;
+          createdAt: number;
+          key: string;
+          uploadId: string;
+        }>,
+        Name
+      >;
+      startUpload: FunctionReference<
+        "mutation",
+        "internal",
+        { bucket: string; contentType?: string; key: string; uploadId: string },
+        null,
+        Name
+      >;
+    };
   };
