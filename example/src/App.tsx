@@ -10,6 +10,8 @@ type StoredFile = {
   publicUrl: string
 }
 
+type UploadMode = 'put' | 'post'
+
 type UploadStatus = {
   id: string
   name: string
@@ -62,6 +64,9 @@ export function App() {
 function Uploader() {
   const generateUploadUrl = useAction(api.files.generateUploadUrl)
   const saveFile = useAction(api.files.saveFile)
+  const generateUploadPost = useAction(api.files.generateUploadPost)
+  const [mode, setMode] = useState<UploadMode>('put')
+  const [lieAboutType, setLieAboutType] = useState(false)
   const [uploads, setUploads] = useState<UploadStatus[]>([])
   const [dragging, setDragging] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
@@ -74,6 +79,12 @@ function Uploader() {
     setUploads((list) => [{ id, name: file.name, state: 'uploading' }, ...list])
     try {
       const contentType = file.type || 'application/octet-stream'
+      if (mode === 'post') {
+        const key = await uploadWithLimits(file, contentType, generateUploadPost, lieAboutType)
+        await saveFile({ key, contentType, size: file.size })
+        update(id, { state: 'done' })
+        return
+      }
       // 1. Ask Convex for a presigned PUT URL.
       const { key, url } = await generateUploadUrl({ fileName: file.name, contentType })
       // 2. Upload the bytes straight to S3. Convex never sees them.
@@ -101,6 +112,12 @@ function Uploader() {
 
   return (
     <section>
+      <UploadModePicker
+        mode={mode}
+        onModeChange={setMode}
+        lieAboutType={lieAboutType}
+        onLieAboutTypeChange={setLieAboutType}
+      />
       <div
         className={`dropzone ${dragging ? 'dragging' : ''}`}
         onClick={() => inputRef.current?.click()}
@@ -142,6 +159,99 @@ function Uploader() {
       )}
     </section>
   )
+}
+
+function UploadModePicker(props: {
+  mode: UploadMode
+  onModeChange: (mode: UploadMode) => void
+  lieAboutType: boolean
+  onLieAboutTypeChange: (value: boolean) => void
+}) {
+  return (
+    <fieldset className="mode">
+      <legend>Upload mode</legend>
+      <label>
+        <input
+          type="radio"
+          name="upload-mode"
+          checked={props.mode === 'put'}
+          onChange={() => props.onModeChange('put')}
+        />
+        Normal upload <span className="muted">(presigned PUT, any file)</span>
+      </label>
+      <label>
+        <input
+          type="radio"
+          name="upload-mode"
+          checked={props.mode === 'post'}
+          onChange={() => props.onModeChange('post')}
+        />
+        Upload with limits{' '}
+        <span className="muted">(presigned POST: max 1 MB, <code>image/*</code> only, enforced by S3)</span>
+      </label>
+      {props.mode === 'post' && (
+        <label className="sub">
+          <input
+            type="checkbox"
+            checked={props.lieAboutType}
+            onChange={(e) => props.onLieAboutTypeChange(e.target.checked)}
+          />
+          Tamper: ask Convex to sign <code>image/png</code>, then send the file&apos;s real type{' '}
+          <span className="muted">(S3 should refuse non-PNG files)</span>
+        </label>
+      )}
+    </fieldset>
+  )
+}
+
+/**
+ * Presigned POST upload. The browser deliberately doesn't check the size or
+ * type itself, so you can see S3 (or the library, before signing) refuse it.
+ * Returns the object key.
+ */
+async function uploadWithLimits(
+  file: File,
+  contentType: string,
+  generateUploadPost: (args: { fileName: string; contentType: string }) => Promise<{
+    url: string
+    fields: Record<string, string>
+    key: string
+  }>,
+  lieAboutType: boolean,
+): Promise<string> {
+  let post
+  try {
+    // 1. Ask Convex for a signed POST policy. A disallowed type fails here.
+    post = await generateUploadPost({
+      fileName: file.name,
+      contentType: lieAboutType ? 'image/png' : contentType,
+    })
+  } catch (err) {
+    throw new Error(`Refused before signing: ${convexErrorMessage(err)}`)
+  }
+  // 2. POST the form straight to S3: signed fields first, the file last.
+  const form = new FormData()
+  for (const [name, value] of Object.entries(post.fields)) form.append(name, value)
+  if (lieAboutType) form.set('Content-Type', contentType)
+  form.append('file', file)
+  const res = await fetch(post.url, { method: 'POST', body: form })
+  if (!res.ok) throw new Error(s3ErrorMessage(res.status, await res.text()))
+  return post.key
+}
+
+/** Pulls the thrown message out of a Convex action error. */
+function convexErrorMessage(err: unknown): string {
+  const message = err instanceof Error ? err.message : String(err)
+  return message.match(/Uncaught Error: (.*)/)?.[1] ?? message
+}
+
+/** Turns an S3 XML error into one readable line. */
+function s3ErrorMessage(status: number, body: string): string {
+  const xml = new DOMParser().parseFromString(body, 'application/xml')
+  const code = xml.querySelector('Code')?.textContent
+  const message = xml.querySelector('Message')?.textContent
+  if (!code) return `S3 refused the upload (${status}): ${body.slice(0, 300)}`
+  return `S3 refused the upload (${status} ${code})${message ? `: ${message}` : ''}`
 }
 
 function FileCard({ file }: { file: StoredFile }) {

@@ -180,3 +180,28 @@ a {
 .actions button:hover {
   border-color: #2955c8;
 }
+
+.mode {
+  margin: 24px 0 0;
+  border: 1px solid #d9dad4;
+  border-radius: 12px;
+  padding: 10px 16px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mode legend {
+  font-weight: 600;
+  padding: 0 4px;
+}
+
+.mode label {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.mode label.sub {
+  margin-left: 24px;
+}

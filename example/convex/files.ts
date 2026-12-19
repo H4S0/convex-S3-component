@@ -31,6 +31,24 @@ export const generateUploadUrl = action({
   },
 })
 
+/**
+ * Presigned POST with limits that S3 enforces: at most 1 MB, images only.
+ * A disallowed type throws here, before anything is signed; a file that is too
+ * big is refused by S3 itself.
+ */
+export const generateUploadPost = action({
+  args: { fileName: v.string(), contentType: v.string() },
+  handler: async (_ctx, { fileName, contentType }) => {
+    const safeName = fileName.replace(/[^\w.-]+/g, '_').slice(-100)
+    return getStorage().generateUploadPost({
+      key: `uploads/${Date.now()}-${safeName}`,
+      contentType,
+      maxSize: 1024 * 1024,
+      allowedContentTypes: ['image/*'],
+    })
+  },
+})
+
 /** Called by the browser after its PUT to S3 succeeds. */
 export const saveFile = action({
   args: { key: v.string(), contentType: v.string(), size: v.number() },
