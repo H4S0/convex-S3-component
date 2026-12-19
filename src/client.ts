@@ -2,6 +2,11 @@ import {
   S3Client,
   PutObjectCommand,
   GetObjectCommand,
+  CreateMultipartUploadCommand,
+  UploadPartCommand,
+  CompleteMultipartUploadCommand,
+  AbortMultipartUploadCommand,
+  HeadObjectCommand,
 } from '@aws-sdk/client-s3'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import type {
@@ -35,6 +40,27 @@ export interface DownloadUrlOptions {
   responseCacheControl?: string
   responseContentDisposition?: string
   responseContentType?: string
+}
+
+export interface CreateMultipartUploadOptions {
+  key?: string
+  contentType: string
+  cacheControl?: string
+  contentDisposition?: string
+}
+
+export interface MultipartPartUrlsOptions {
+  key: string
+  uploadId: string
+  /** Part numbers to sign, 1 to 10,000. */
+  partNumbers: number[]
+  /** Seconds each URL stays valid. Defaults to 3600. */
+  expiresIn?: number
+}
+
+export interface CompletedPart {
+  partNumber: number
+  etag: string
 }
 
 type RunQueryCtx = {
@@ -225,5 +251,186 @@ export class S3Storage {
       key,
       bucket: this.config.bucket,
     })
+  }
+
+  // --- Multipart uploads -------------------------------------------------
+  // For large files: the browser uploads the file in parts (at least 5 MiB
+  // each, except the last) straight to S3 using presigned UploadPart URLs.
+  // Every started upload is recorded in the component's `uploads` table until
+  // it is completed or aborted, so abandoned ones can be cleaned up with
+  // abortStaleUploads().
+
+  /** Starts a multipart upload. Run it from an action. */
+  async createMultipartUpload(
+    ctx: RunMutationCtx,
+    options: CreateMultipartUploadOptions,
+  ): Promise<{ key: string; uploadId: string }> {
+    const key = options.key ?? crypto.randomUUID()
+    const result = await this.getClient().send(
+      new CreateMultipartUploadCommand({
+        Bucket: this.config.bucket,
+        Key: key,
+        ContentType: options.contentType,
+        CacheControl: options.cacheControl ?? this.config.defaultCacheControl,
+        ContentDisposition: options.contentDisposition,
+      }),
+    )
+    if (!result.UploadId) {
+      throw new Error('S3 did not return an UploadId for the multipart upload')
+    }
+    await ctx.runMutation(this.component.uploads.startUpload, {
+      bucket: this.config.bucket,
+      key,
+      uploadId: result.UploadId,
+      contentType: options.contentType,
+    })
+    return { key, uploadId: result.UploadId }
+  }
+
+  /** Presigned PUT URLs for the given parts of a multipart upload. */
+  async getMultipartPartUrls(
+    options: MultipartPartUrlsOptions,
+  ): Promise<Array<{ partNumber: number; url: string }>> {
+    const client = this.getClient()
+    return Promise.all(
+      options.partNumbers.map(async (partNumber) => {
+        if (
+          !Number.isInteger(partNumber) ||
+          partNumber < 1 ||
+          partNumber > 10000
+        ) {
+          throw new Error(
+            `Invalid part number ${partNumber}: must be an integer from 1 to 10000`,
+          )
+        }
+        const url = await getSignedUrl(
+          client,
+          new UploadPartCommand({
+            Bucket: this.config.bucket,
+            Key: options.key,
+            UploadId: options.uploadId,
+            PartNumber: partNumber,
+          }),
+          { expiresIn: options.expiresIn ?? 3600 },
+        )
+        return { partNumber, url }
+      }),
+    )
+  }
+
+  /**
+   * Completes a multipart upload and records the object's metadata (size and
+   * content type as S3 reports them). Run it from an action.
+   */
+  async completeMultipartUpload(
+    ctx: RunMutationCtx,
+    options: { key: string; uploadId: string; parts: CompletedPart[] },
+  ): Promise<{
+    key: string
+    size: number
+    contentType?: string
+    publicUrl: string
+  }> {
+    if (options.parts.length === 0) {
+      throw new Error('completeMultipartUpload needs at least one part')
+    }
+    const client = this.getClient()
+    const parts = [...options.parts].sort((a, b) => a.partNumber - b.partNumber)
+    await client.send(
+      new CompleteMultipartUploadCommand({
+        Bucket: this.config.bucket,
+        Key: options.key,
+        UploadId: options.uploadId,
+        MultipartUpload: {
+          Parts: parts.map((part) => ({
+            PartNumber: part.partNumber,
+            ETag: part.etag,
+          })),
+        },
+      }),
+    )
+    await ctx.runMutation(this.component.uploads.finishUpload, {
+      bucket: this.config.bucket,
+      uploadId: options.uploadId,
+    })
+    const head = await client.send(
+      new HeadObjectCommand({ Bucket: this.config.bucket, Key: options.key }),
+    )
+    const size = head.ContentLength ?? 0
+    const contentType = head.ContentType
+    await ctx.runMutation(this.component.lib.upsertMetadata, {
+      key: options.key,
+      bucket: this.config.bucket,
+      contentType,
+      size,
+    })
+    return {
+      key: options.key,
+      size,
+      contentType,
+      publicUrl: this.getPublicUrl(options.key),
+    }
+  }
+
+  /**
+   * Aborts a multipart upload: S3 deletes the parts uploaded so far. Aborting
+   * an upload that no longer exists is not an error. Run it from an action.
+   */
+  async abortMultipartUpload(
+    ctx: RunMutationCtx,
+    options: { key: string; uploadId: string },
+  ): Promise<void> {
+    try {
+      await this.getClient().send(
+        new AbortMultipartUploadCommand({
+          Bucket: this.config.bucket,
+          Key: options.key,
+          UploadId: options.uploadId,
+        }),
+      )
+    } catch (err) {
+      if ((err as { name?: string })?.name !== 'NoSuchUpload') throw err
+    }
+    await ctx.runMutation(this.component.uploads.finishUpload, {
+      bucket: this.config.bucket,
+      uploadId: options.uploadId,
+    })
+  }
+
+  /** Multipart uploads in this bucket that are still in progress. */
+  async listPendingUploads(
+    ctx: RunQueryCtx,
+    options?: { olderThanMs?: number; limit?: number },
+  ) {
+    return ctx.runQuery(this.component.uploads.listStaleUploads, {
+      bucket: this.config.bucket,
+      startedBefore: Date.now() - (options?.olderThanMs ?? 0),
+      limit: options?.limit,
+    })
+  }
+
+  /**
+   * Aborts every multipart upload started more than `olderThanMs` ago that
+   * was never completed or aborted. Run it from an action, for example on a
+   * Convex cron. Returns how many uploads were aborted.
+   */
+  async abortStaleUploads(
+    ctx: RunMutationCtx,
+    options: { olderThanMs: number },
+  ): Promise<{ aborted: number }> {
+    const startedBefore = Date.now() - options.olderThanMs
+    let aborted = 0
+    for (;;) {
+      const batch = await ctx.runQuery(
+        this.component.uploads.listStaleUploads,
+        { bucket: this.config.bucket, startedBefore, limit: 100 },
+      )
+      if (batch.length === 0) break
+      for (const upload of batch) {
+        await this.abortMultipartUpload(ctx, upload)
+        aborted++
+      }
+    }
+    return { aborted }
   }
 }
