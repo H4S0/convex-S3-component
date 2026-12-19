@@ -81,7 +81,7 @@ function Uploader() {
       const contentType = file.type || 'application/octet-stream'
       if (mode === 'post') {
         const key = await uploadWithLimits(file, contentType, generateUploadPost, lieAboutType)
-        await saveFile({ key, contentType, size: file.size })
+        await saveFile({ key })
         update(id, { state: 'done' })
         return
       }

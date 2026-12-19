@@ -29,7 +29,7 @@ async function postForm(
   for (const [name, value] of Object.entries({ ...post.fields, ...overrides })) {
     form.append(name, value)
   }
-  form.append('file', new Blob([body]), 'upload.bin')
+  form.append('file', new Blob([body as BlobPart]), 'upload.bin')
   const res = await fetch(post.url, { method: 'POST', body: form })
   return { status: res.status, body: await res.text() }
 }
