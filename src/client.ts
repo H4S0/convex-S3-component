@@ -73,8 +73,8 @@ type RunMutationCtx = {
 }
 type RunActionCtx = {
   runAction: GenericActionCtx<GenericDataModel>['runAction']
-  runQuery: GenericQueryCtx<GenericDataModel>['runQuery']
-  runMutation: GenericMutationCtx<GenericDataModel>['runMutation']
+  runQuery: GenericActionCtx<GenericDataModel>['runQuery']
+  runMutation: GenericActionCtx<GenericDataModel>['runMutation']
 }
 
 type ResolvedS3Config = Required<
