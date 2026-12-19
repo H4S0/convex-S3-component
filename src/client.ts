@@ -2,6 +2,8 @@ import {
   S3Client,
   PutObjectCommand,
   GetObjectCommand,
+  DeleteObjectCommand,
+  DeleteObjectsCommand,
 } from '@aws-sdk/client-s3'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import type {
@@ -36,6 +38,16 @@ export interface DownloadUrlOptions {
   responseContentDisposition?: string
   responseContentType?: string
 }
+
+export interface DeleteObjectsResult {
+  /** Keys S3 reported as deleted. S3 also reports keys that did not exist. */
+  deleted: string[]
+  /** Keys S3 could not delete. Their metadata rows are kept. */
+  failed: { key: string; code?: string; message: string }[]
+}
+
+/** S3 accepts at most 1000 keys per DeleteObjects request. */
+const DELETE_OBJECTS_BATCH_SIZE = 1000
 
 type RunQueryCtx = {
   runQuery: GenericQueryCtx<GenericDataModel>['runQuery']
@@ -220,10 +232,71 @@ export class S3Storage {
     })
   }
 
-  async deleteObject(ctx: RunMutationCtx, key: string) {
+  /**
+   * Deletes the object from S3, then its metadata row. Deleting a key that
+   * doesn't exist is not an error.
+   */
+  async deleteObject(ctx: RunActionCtx, key: string): Promise<void> {
+    await this.getClient().send(
+      new DeleteObjectCommand({ Bucket: this.config.bucket, Key: key }),
+    )
     await ctx.runMutation(this.component.lib.deleteMetadata, {
       key,
       bucket: this.config.bucket,
     })
+  }
+
+  /**
+   * Deletes many objects from S3 (in batches of up to 1000 keys) and then the
+   * metadata rows of the ones that were deleted. Keys that don't exist count
+   * as deleted, as S3 reports them that way.
+   */
+  async deleteObjects(
+    ctx: RunActionCtx,
+    keys: string[],
+  ): Promise<DeleteObjectsResult> {
+    const unique = [...new Set(keys)]
+    const result: DeleteObjectsResult = { deleted: [], failed: [] }
+    const client = this.getClient()
+
+    for (let i = 0; i < unique.length; i += DELETE_OBJECTS_BATCH_SIZE) {
+      const batch = unique.slice(i, i + DELETE_OBJECTS_BATCH_SIZE)
+      let errors: { key: string; code?: string; message: string }[]
+      try {
+        const response = await client.send(
+          new DeleteObjectsCommand({
+            Bucket: this.config.bucket,
+            Delete: {
+              Objects: batch.map((Key) => ({ Key })),
+              // Only report errors; everything else in the batch was deleted.
+              Quiet: true,
+            },
+          }),
+        )
+        errors = (response.Errors ?? []).map((e) => ({
+          key: e.Key ?? '',
+          code: e.Code,
+          message: e.Message ?? e.Code ?? 'Unknown error',
+        }))
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err)
+        result.failed.push(...batch.map((key) => ({ key, message })))
+        continue
+      }
+
+      const failedKeys = new Set(errors.map((e) => e.key))
+      const deleted = batch.filter((key) => !failedKeys.has(key))
+      result.failed.push(...errors)
+      result.deleted.push(...deleted)
+
+      if (deleted.length > 0) {
+        await ctx.runMutation(this.component.lib.deleteManyMetadata, {
+          keys: deleted,
+          bucket: this.config.bucket,
+        })
+      }
+    }
+
+    return result
   }
 }
