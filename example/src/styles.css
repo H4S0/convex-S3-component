@@ -180,3 +180,20 @@ a {
 .actions button:hover {
   border-color: #2955c8;
 }
+
+.actions button.danger {
+  color: #b3261e;
+}
+
+.actions button.danger:hover {
+  border-color: #b3261e;
+}
+
+.actions button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.actions {
+  flex-wrap: wrap;
+}

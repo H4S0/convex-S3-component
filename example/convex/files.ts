@@ -31,11 +31,14 @@ export const generateUploadUrl = action({
   },
 })
 
-/** Called by the browser after its PUT to S3 succeeds. */
+/**
+ * Called by the browser after its PUT to S3 succeeds. Size and content type
+ * are read from S3, so the browser only sends the key.
+ */
 export const saveFile = action({
-  args: { key: v.string(), contentType: v.string(), size: v.number() },
-  handler: async (ctx, { key, contentType, size }) => {
-    await getStorage().syncMetadata(ctx, key, { contentType, size })
+  args: { key: v.string() },
+  handler: async (ctx, { key }) => {
+    await getStorage().syncMetadata(ctx, key)
   },
 })
 
@@ -47,6 +50,14 @@ export const listFiles = query({
     return files
       .map((file) => ({ ...file, publicUrl: storage.getPublicUrl(file.key) }))
       .reverse()
+  },
+})
+
+/** Deletes the object from S3 and its metadata row. */
+export const deleteFile = action({
+  args: { key: v.string() },
+  handler: async (ctx, { key }) => {
+    await getStorage().deleteObject(ctx, key)
   },
 })
 

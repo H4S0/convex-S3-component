@@ -66,3 +66,24 @@ export const deleteMetadata = mutation({
     return null
   },
 })
+
+export const deleteManyMetadata = mutation({
+  args: { keys: v.array(v.string()), bucket: v.string() },
+  returns: v.object({ deleted: v.number() }),
+  handler: async (ctx, args) => {
+    let deleted = 0
+    for (const key of args.keys) {
+      const existing = await ctx.db
+        .query('metadata')
+        .withIndex('bucket_key', (q) =>
+          q.eq('bucket', args.bucket).eq('key', key),
+        )
+        .unique()
+      if (existing) {
+        await ctx.db.delete(existing._id)
+        deleted++
+      }
+    }
+    return { deleted }
+  },
+})
