@@ -1,5 +1,5 @@
 /// <reference types="vite/client" />
-import { HeadObjectCommand } from '@aws-sdk/client-s3'
+import { HeadObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3'
 import { convexTest } from 'convex-test'
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
 import { api } from '../convex/_generated/api'
@@ -20,13 +20,14 @@ const modules = import.meta.glob('../convex/**/*.ts')
 /** The component's own functions, run in convex-test as if mounted in an app. */
 function setupComponent() {
   const t = convexTest(schema, modules)
-  // S3Storage only needs runQuery/runMutation; forward them to convex-test so
-  // the client's ctx-based methods run against the real component functions.
+  // S3Storage only needs runQuery/runMutation/runAction; forward them to
+  // convex-test so the client's ctx-based methods run against the real
+  // component functions.
   const ctx = {
     runQuery: (ref: any, args?: any) => t.query(ref, args),
     runMutation: (ref: any, args?: any) => t.mutation(ref, args),
     runAction: (ref: any, args?: any) => t.action(ref, args),
-  }
+  } as any
   return { t, ctx }
 }
 
@@ -340,21 +341,40 @@ describe('component metadata functions', () => {
 
 describe('S3Storage metadata methods (through convex-test)', () => {
   const storage = new S3Storage(component, testS3Config)
+  const prefix = uniquePrefix()
+
+  // syncMetadata reads size and type from S3, so the objects must exist.
+  async function putObject(key: string, size: number, contentType: string) {
+    await s3.send(
+      new PutObjectCommand({
+        Bucket: S3_TEST_BUCKET,
+        Key: key,
+        Body: new Uint8Array(size),
+        ContentType: contentType,
+      }),
+    )
+  }
+
+  beforeAll(async () => {
+    await ensureTestBucket()
+  })
+
+  afterAll(async () => {
+    await deletePrefix(prefix)
+  })
 
   test('syncMetadata, getMetadata, listMetadata use the configured bucket', async () => {
     const { t, ctx } = setupComponent()
-    await storage.syncMetadata(ctx, 'photos/cat.png', {
-      contentType: 'image/png',
-      size: 1234,
-    })
-    await storage.syncMetadata(ctx, 'photos/dog.png', {
-      contentType: 'image/png',
-      size: 99,
-    })
+    const cat = `${prefix}photos/cat.png`
+    const dog = `${prefix}photos/dog.png`
+    await putObject(cat, 1234, 'image/png')
+    await putObject(dog, 99, 'image/png')
+    await storage.syncMetadata(ctx, cat)
+    await storage.syncMetadata(ctx, dog)
 
-    expect(await storage.getMetadata(ctx, 'photos/cat.png')).toEqual({
+    expect(await storage.getMetadata(ctx, cat)).toEqual({
       bucket: S3_TEST_BUCKET,
-      key: 'photos/cat.png',
+      key: cat,
       contentType: 'image/png',
       size: 1234,
     })
@@ -375,8 +395,9 @@ describe('S3Storage metadata methods (through convex-test)', () => {
 
   test('deleteObject removes the metadata row', async () => {
     const { ctx } = setupComponent()
-    const key = `${uniquePrefix()}gone.txt`
-    await storage.syncMetadata(ctx, key, { contentType: 'text/plain', size: 1 })
+    const key = `${prefix}gone.txt`
+    await putObject(key, 1, 'text/plain')
+    await storage.syncMetadata(ctx, key)
     await storage.deleteObject(ctx, key)
     expect(await storage.getMetadata(ctx, key)).toBeNull()
   })
